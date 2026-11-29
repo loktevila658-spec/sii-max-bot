@@ -32,3 +32,7 @@ data/
 *.sqlite3
 *.sqlite3-wal
 *.sqlite3-shm
+
+# Reproducible educational source concepts
+!tools/question_bank/concepts.json
+bank_export/

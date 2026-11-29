@@ -12,8 +12,7 @@ os.environ.setdefault('FEEDBACK_FILE','/data/feedback.json')
 def run():
  from education import Education
  db=Education()
- with db.tx() as c:empty=c.execute('SELECT COUNT(*) FROM edu_questions').fetchone()[0]==0
- if empty:db.import_bank(str(ROOT/'question_bank.json'))
+ db.sync_bank(str(ROOT/'question_bank.json'))
  port=int(os.getenv('PORT','8000'))
  children=[]
  def stop(*args):

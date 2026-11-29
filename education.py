@@ -1,5 +1,5 @@
 """Persistent teaching workflow. SQLite must reside on a shared local durable disk."""
-import sqlite3,json,time,secrets,random,os
+import sqlite3,json,time,secrets,random,os,hashlib
 from contextlib import contextmanager
 class Education:
  def __init__(self,path=None):
@@ -12,6 +12,8 @@ CREATE TABLE IF NOT EXISTS edu_questions(id INTEGER PRIMARY KEY,category INTEGER
 CREATE TABLE IF NOT EXISTS edu_assignments(id INTEGER PRIMARY KEY,teacher TEXT NOT NULL,group_id INTEGER NOT NULL REFERENCES edu_groups(id),topic TEXT NOT NULL,count INTEGER NOT NULL,minutes INTEGER NOT NULL,deadline REAL NOT NULL,created REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS edu_attempts(id INTEGER PRIMARY KEY,assignment_id INTEGER NOT NULL REFERENCES edu_assignments(id),user_id TEXT NOT NULL REFERENCES edu_students(user_id),status TEXT NOT NULL DEFAULT 'pending',started REAL,finished REAL,questions TEXT NOT NULL,answers TEXT NOT NULL DEFAULT '{}',UNIQUE(assignment_id,user_id));
 CREATE TABLE IF NOT EXISTS edu_outbox(id INTEGER PRIMARY KEY,attempt_id INTEGER NOT NULL UNIQUE REFERENCES edu_attempts(id),chat_id INTEGER NOT NULL,teacher_name TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',tries INTEGER NOT NULL DEFAULT 0,next_try REAL NOT NULL DEFAULT 0,lease REAL);
+CREATE TABLE IF NOT EXISTS edu_bank_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS edu_publications(question_id INTEGER NOT NULL REFERENCES edu_questions(id),teacher TEXT NOT NULL,approved INTEGER NOT NULL,updated REAL NOT NULL,PRIMARY KEY(question_id,teacher));
 CREATE TABLE IF NOT EXISTS edu_sessions(token TEXT PRIMARY KEY,teacher TEXT NOT NULL,expires REAL NOT NULL,credential TEXT NOT NULL);
 ''')
  @contextmanager
@@ -58,18 +60,68 @@ CREATE TABLE IF NOT EXISTS edu_sessions(token TEXT PRIMARY KEY,teacher TEXT NOT 
    for q in bank['questions']:
     if len(q['options'])!=3 or sum(bool(o['is_correct']) for o in q['options'])!=1:raise ValueError('Некорректный банк')
     c.execute('INSERT INTO edu_questions VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET category=excluded.category,family=excluded.family,payload=excluded.payload,approved=excluded.approved',(q['id'],q['category_id'],q['family_id'],json.dumps(q,ensure_ascii=False),int(approve or q.get('review_status')=='approved')))
+ def sync_bank(self,path):
+  """Install content revision once; preserve rosters, snapshots and unchanged reviews."""
+  with open(path,encoding='utf8') as f:bank=json.load(f)
+  digest=hashlib.sha256(json.dumps(bank,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+  with self.tx() as c:
+   prior=c.execute("SELECT value FROM edu_bank_meta WHERE key='digest'").fetchone()
+   if prior and prior['value']==digest:return False
+   ids=[q['id'] for q in bank['questions']]
+   if len(ids)!=len(set(ids)):raise ValueError('Повторяющиеся ID вопросов')
+   for q in bank['questions']:
+    if len(q['options'])!=3 or sum(bool(o['is_correct']) for o in q['options'])!=1:raise ValueError('Некорректный банк')
+    payload=json.dumps(q,ensure_ascii=False)
+    old=c.execute('SELECT payload FROM edu_questions WHERE id=?',(q['id'],)).fetchone()
+    if old and old['payload']!=payload:c.execute('DELETE FROM edu_publications WHERE question_id=?',(q['id'],))
+    c.execute('INSERT INTO edu_questions VALUES(?,?,?,?,0) ON CONFLICT(id) DO UPDATE SET category=excluded.category,family=excluded.family,payload=excluded.payload,approved=0',(q['id'],q['category_id'],q['family_id'],payload))
+   # Existing attempts contain complete question snapshots; retiring a bank cannot alter them.
+   c.execute('CREATE TEMP TABLE current_bank(id INTEGER PRIMARY KEY)')
+   c.executemany('INSERT INTO current_bank VALUES(?)',[(i,) for i in ids])
+   c.execute('DELETE FROM edu_publications WHERE question_id NOT IN (SELECT id FROM current_bank)')
+   c.execute('DELETE FROM edu_questions WHERE id NOT IN (SELECT id FROM current_bank)')
+   c.execute("INSERT OR REPLACE INTO edu_bank_meta VALUES('digest',?)",(digest,))
+   return True
+ def bank_status(self,teacher):
+  with self.tx() as c:
+   return [dict(r) for r in c.execute('SELECT q.category,COUNT(*) total,SUM(COALESCE(p.approved,q.approved)) published,COUNT(DISTINCT q.family) families FROM edu_questions q LEFT JOIN edu_publications p ON p.question_id=q.id AND p.teacher=? GROUP BY q.category ORDER BY q.category',(str(teacher),))]
+ def questions(self,teacher,category=0,status='all',query='',offset=0):
+  if status not in ('all','draft','published'):raise ValueError('Неизвестный статус')
+  with self.tx() as c:
+   found=[]
+   for r in c.execute('SELECT q.*,COALESCE(p.approved,q.approved) publication FROM edu_questions q LEFT JOIN edu_publications p ON p.question_id=q.id AND p.teacher=? ORDER BY q.category,q.id',(str(teacher),)):
+    if category and r['category']!=category:continue
+    if status!='all' and bool(r['publication'])!=(status=='published'):continue
+    q=json.loads(r['payload'])
+    if query and query.casefold() not in (q['text']+' '+q['explanation']).casefold():continue
+    q['published']=bool(r['publication']);found.append(q)
+   return {'total':len(found),'items':found[offset:offset+20],'offset':offset,'limit':20}
+ def publish(self,teacher,ids,approved):
+  if type(approved) is not bool or not isinstance(ids,list) or not 1<=len(ids)<=1000 or any(type(i) is not int for i in ids):raise ValueError('Выберите от 1 до 1000 вопросов')
+  ids=list(set(ids))
+  with self.tx() as c:
+   for i in ids:
+    if not c.execute('SELECT 1 FROM edu_questions WHERE id=?',(i,)).fetchone():raise ValueError('Вопрос не найден; обновите страницу')
+   c.executemany('INSERT INTO edu_publications VALUES(?,?,?,?) ON CONFLICT(question_id,teacher) DO UPDATE SET approved=excluded.approved,updated=excluded.updated',[(i,str(teacher),int(approved),time.time()) for i in ids])
+  return len(ids)
  def assign(self,teacher,group,category,count,minutes,deadline,teacher_name,topic):
-  if not 1<=count<=20 or not 1<=minutes<=180 or deadline<=time.time():raise ValueError('Проверьте число вопросов, время и срок')
+  if not 1<=count<=100 or not 1<=minutes<=180 or deadline<=time.time():raise ValueError('Проверьте число вопросов, время и срок')
   with self.tx() as c:
    if not c.execute('SELECT 1 FROM edu_groups WHERE id=? AND teacher=?',(group,str(teacher))).fetchone():raise PermissionError('Нет доступа к группе')
    students=c.execute("SELECT * FROM edu_students WHERE group_id=? AND stage='done'",(group,)).fetchall()
    if not students:raise ValueError('В группе пока нет студентов')
    pool={}
-   for row in c.execute('SELECT * FROM edu_questions WHERE category=? AND approved=1',(category,)):pool.setdefault(row['family'],[]).append(json.loads(row['payload']))
-   if len(pool)<count:raise ValueError('Недостаточно проверенных вопросов разных семейств')
+   for row in c.execute('SELECT q.* FROM edu_questions q LEFT JOIN edu_publications p ON p.question_id=q.id AND p.teacher=? WHERE category=? AND COALESCE(p.approved,q.approved)=1',(str(teacher),category)):pool.setdefault(row['family'],[]).append(json.loads(row['payload']))
+   available=sum(map(len,pool.values()))
+   if available<count:raise ValueError(f'В теме опубликовано {available} вопросов, запрошено {count}. Откройте вкладку «Вопросы» и опубликуйте нужные задания.')
    aid=c.execute('INSERT INTO edu_assignments(teacher,group_id,topic,count,minutes,deadline,created) VALUES(?,?,?,?,?,?,?)',(str(teacher),group,topic,count,minutes,deadline,time.time())).lastrowid
    for s in students:
-    qs=[random.choice(pool[k]) for k in random.sample(list(pool),count)]
+    # Round-robin across shuffled families maximises diversity before taking variants.
+    buckets=[random.sample(v,len(v)) for v in pool.values()];random.shuffle(buckets);qs=[]
+    while len(qs)<count:
+     for bucket in buckets:
+      if bucket and len(qs)<count:qs.append(bucket.pop())
+    random.shuffle(qs)
     for q in qs:random.shuffle(q['options'])
     at=c.execute('INSERT INTO edu_attempts(assignment_id,user_id,questions) VALUES(?,?,?)',(aid,s['user_id'],json.dumps(qs,ensure_ascii=False))).lastrowid
     c.execute('INSERT INTO edu_outbox(attempt_id,chat_id,teacher_name) VALUES(?,?,?)',(at,s['chat_id'],teacher_name))

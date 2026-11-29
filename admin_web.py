@@ -75,6 +75,25 @@ def tests():
   rows=[dict(r) for r in c.execute('SELECT * FROM edu_assignments WHERE teacher=? ORDER BY id DESC',(request.teacher,))]
   for row in rows:row['notifications']=[dict(r) for r in c.execute('SELECT o.status,COUNT(*) count FROM edu_outbox o JOIN edu_attempts t ON t.id=o.attempt_id WHERE t.assignment_id=? GROUP BY o.status',(row['id'],))]
  return jsonify(rows)
+@app.get('/api/questions')
+@auth
+def question_list():
+ category=int(request.args.get('category',0));offset=int(request.args.get('offset',0))
+ if category not in range(11) or offset<0:raise ValueError('Неверный фильтр')
+ return jsonify(db.questions(request.teacher,category,request.args.get('status','all'),request.args.get('q','')[:200],offset))
+@app.get('/api/questions/status')
+@auth
+def question_status():return jsonify(db.bank_status(request.teacher))
+@app.get('/api/questions/sources')
+@auth
+def question_sources():
+ bank=json.loads((Path(__file__).parent/'question_bank.json').read_text())
+ return jsonify(sources=bank.get('sources',[]),note=bank.get('editorial_note',''))
+@app.post('/api/questions/publication')
+@auth
+def question_publication():
+ body=request.get_json(silent=True) or {}
+ return jsonify(updated=db.publish(request.teacher,body.get('ids'),body.get('published')))
 @app.get('/api/results')
 @auth
 def results():return jsonify(db.report(request.teacher))
