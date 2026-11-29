@@ -5,9 +5,9 @@ from dotenv import load_dotenv
 load_dotenv()
 ROOT=Path(__file__).resolve().parent
 os.chdir(ROOT)
-os.environ.setdefault('EDUCATION_DB','/app/data/education.sqlite3')
-os.environ.setdefault('USERS_FILE','/app/data/users.json')
-os.environ.setdefault('FEEDBACK_FILE','/app/data/feedback.json')
+os.environ.setdefault('EDUCATION_DB','/data/education.sqlite3')
+os.environ.setdefault('USERS_FILE','/data/users.json')
+os.environ.setdefault('FEEDBACK_FILE','/data/feedback.json')
 
 def run():
  from education import Education
