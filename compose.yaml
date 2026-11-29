@@ -1,0 +1,18 @@
+services:
+  cabinet:
+    build: .
+    env_file: .env
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - education-data:/data
+    restart: unless-stopped
+  bot:
+    build: .
+    command: python bot.py
+    env_file: .env
+    volumes:
+      - education-data:/data
+    restart: unless-stopped
+volumes:
+  education-data:

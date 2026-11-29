@@ -1,0 +1,34 @@
+# Secrets
+config.py
+.env
+*.token
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# Virtual environment
+.venv/
+venv/
+env/
+ENV/
+
+# IDE
+.vscode/
+.idea/
+
+*.json
+!dictionary.xlsx
+
+# Logs
+*.log
+# Education source data and runtime database
+!question_bank.json
+!topics.json
+data/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
